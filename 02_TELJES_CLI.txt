@@ -1,0 +1,1050 @@
+# CSNS – Teljes CLI gyűjtemény (minden eszköz)
+
+> **Állapot:** 2026-11-23
+> **Jelölések:** ✅ kész és tesztelt · ⚠️ kész, de ellenőrizendő · ⛔ blokkolt / hiányzik
+> **Fontos:** a portszámok a terv szerintiek. Ha a `.pkt`-ban más porton van a kábel,
+> csak a portszámot írd át – a logika nem változik.
+
+---
+
+## 0. Cím- és porttérkép (gyors áttekintés)
+
+### VLAN-ok
+
+| VLAN | Név | Hálózat | Átjáró (HSRP) | Hol |
+|---|---|---|---|---|
+| 10 | SZERVER | 192.168.1.0/27 | 192.168.1.1 | Budapest |
+| 20 | KLIENS | 192.168.0.0/25 | 192.168.0.1 | Budapest |
+| 30 | WIFI | 192.168.0.192/26 | 192.168.0.193 | Budapest |
+| 99 | MGMT | 192.168.1.96/28 | 192.168.1.97 | Budapest (native) |
+| 10 | TERMINAL | 192.168.0.128/26 | 192.168.0.129 | Depo |
+
+### WAN / ISP
+
+| Link | A oldal | B oldal | Hálózat |
+|---|---|---|---|
+| R1 ↔ R2 | Se0/1/0 10.0.0.1 | Se0/1/1 10.0.0.2 | 10.0.0.0/30 |
+| R2 ↔ Depo_R1 | Se0/1/0 10.0.0.5 | Se0/1/0 10.0.0.6 | 10.0.0.4/30 |
+| R2 ↔ Csomagpont_R1 | Se0/2/1 10.0.0.9 | Se0/1/0 10.0.0.10 | 10.0.0.8/30 |
+| R1 ↔ ASA | Gi0/0/1 192.168.1.114 | inside1 192.168.1.113 | 192.168.1.112/30 |
+| R2 ↔ ASA | Gi0/0/1 192.168.1.118 | inside2 192.168.1.117 | 192.168.1.116/30 |
+| ASA ↔ ISP | outside 203.0.113.2 | Gi0/0/0 203.0.113.1 | 203.0.113.0/30 |
+| ISP ↔ Csomagpont | Gi0/0/1 203.0.113.5 | Gi0/0/1 203.0.113.6 | 203.0.113.4/30 |
+| ISP ↔ Új iroda | Vlan1 203.0.113.9 | Gi0/0/0 203.0.113.10 | 203.0.113.8/30 |
+
+### Porttérkép
+
+| Eszköz | Port | Hova | Mód |
+|---|---|---|---|
+| SW1 | Fa0/1 | R1 Gi0/0/0 | trunk |
+| SW1 | Fa0/10, Fa0/11 | Server0, Server1 | access VLAN 10 |
+| SW1 | Fa0/23, Fa0/24 | SW2 Fa0/23, Fa0/24 | Po1 (LACP trunk) |
+| SW2 | Fa0/1 | R2 Gi0/0/0 | trunk |
+| SW2 | Fa0/10, Fa0/11 | PC0, PC1 | access VLAN 20 |
+| SW2 | Fa0/20 | Budapest_HR (LAN port) | access VLAN 30 |
+| ASA | Gig1/1 | R1 Gi0/0/1 | inside1 |
+| ASA | Gig1/2 | R2 Gi0/0/1 | inside2 |
+| ASA | Gig1/3 | ISP Gig0/0/0 | outside |
+
+---
+
+## 1. Közös alap (minden Cisco eszközön)
+
+```
+enable
+configure terminal
+
+hostname <ESZKÖZNEV>
+enable secret cisco
+service password-encryption
+no ip domain-lookup
+banner motd #CSNS - jogosulatlan hozzaferes tilos#
+
+ip domain-name csns.local
+username admin privilege 15 secret cisco
+crypto key generate rsa modulus 1024
+ip ssh version 2
+
+line con 0
+ password cisco
+ login
+exit
+line vty 0 15
+ login local
+ transport input ssh
+exit
+
+end
+write memory
+```
+
+> A `crypto key generate rsa modulus 1024` a 2960-on is működik.
+> Ha a parancs rákérdez a modulusra, írd be: `1024`.
+
+---
+
+## 2. Budapest_SW1 ✅
+
+```
+enable
+configure terminal
+
+hostname Budapest_SW1
+enable secret cisco
+service password-encryption
+no ip domain-lookup
+banner motd #CSNS - Budapest SW1 - jogosulatlan hozzaferes tilos#
+
+vtp mode transparent
+
+vlan 10
+ name SZERVER
+exit
+vlan 20
+ name KLIENS
+exit
+vlan 30
+ name WIFI
+exit
+vlan 99
+ name MGMT
+exit
+
+! --- Po1: SW1 <-> SW2 ---
+interface range FastEthernet0/23-24
+ channel-group 1 mode active
+exit
+
+interface Port-channel1
+ description -> Budapest_SW2 Po1
+ switchport mode trunk
+ switchport trunk native vlan 99
+ switchport trunk allowed vlan 10,20,30,99
+exit
+
+! --- Trunk a router fele ---
+interface FastEthernet0/1
+ description -> Budapest_R1 Gi0/0/0
+ switchport mode trunk
+ switchport trunk native vlan 99
+ switchport trunk allowed vlan 10,20,30,99
+exit
+
+! --- Szerverek ---
+interface range FastEthernet0/10-11
+ description Szerverek
+ switchport mode access
+ switchport access vlan 10
+ switchport nonegotiate
+ switchport port-security
+ switchport port-security maximum 1
+ switchport port-security mac-address sticky
+ switchport port-security violation restrict
+ no shutdown
+exit
+
+! --- Nem hasznalt portok ---
+interface range FastEthernet0/2-9
+ shutdown
+exit
+interface range FastEthernet0/12-22
+ shutdown
+exit
+
+spanning-tree mode rapid-pvst
+spanning-tree vlan 10,20,30,99 priority 4096
+
+interface Vlan99
+ description Menedzsment
+ ip address 192.168.1.107 255.255.255.240
+ no shutdown
+exit
+ip default-gateway 192.168.1.97
+
+ip domain-name csns.local
+username admin privilege 15 secret cisco
+crypto key generate rsa modulus 1024
+line vty 0 15
+ login local
+ transport input ssh
+exit
+
+end
+write memory
+```
+
+---
+
+## 3. Budapest_SW2 ✅
+
+```
+enable
+configure terminal
+
+hostname Budapest_SW2
+enable secret cisco
+service password-encryption
+no ip domain-lookup
+banner motd #CSNS - Budapest SW2 - jogosulatlan hozzaferes tilos#
+
+vtp mode transparent
+
+vlan 10
+ name SZERVER
+exit
+vlan 20
+ name KLIENS
+exit
+vlan 30
+ name WIFI
+exit
+vlan 99
+ name MGMT
+exit
+
+interface range FastEthernet0/23-24
+ channel-group 1 mode active
+exit
+
+interface Port-channel1
+ description -> Budapest_SW1 Po1
+ switchport mode trunk
+ switchport trunk native vlan 99
+ switchport trunk allowed vlan 10,20,30,99
+exit
+
+interface FastEthernet0/1
+ description -> Budapest_R2 Gi0/0/0
+ switchport mode trunk
+ switchport trunk native vlan 99
+ switchport trunk allowed vlan 10,20,30,99
+exit
+
+! --- Kliens gep ——
+interface range FastEthernet0/10-11
+ description Kliens PC-k
+ switchport mode access
+ switchport access vlan 20
+ switchport nonegotiate
+ switchport port-security
+ switchport port-security maximum 1
+ switchport port-security mac-address sticky
+ switchport port-security violation restrict
+ no shutdown
+exit
+
+! --- WiFi router (AP mod) ---
+interface FastEthernet0/20
+ description -> Budapest_HR LAN port
+ switchport mode access
+ switchport access vlan 30
+ switchport nonegotiate
+ no shutdown
+exit
+
+interface range FastEthernet0/2-9
+ shutdown
+exit
+interface range FastEthernet0/12-19
+ shutdown
+exit
+interface range FastEthernet0/21-22
+ shutdown
+exit
+
+spanning-tree mode rapid-pvst
+spanning-tree vlan 10,20,30,99 priority 8192
+
+interface Vlan99
+ description Menedzsment
+ ip address 192.168.1.108 255.255.255.240
+ no shutdown
+exit
+ip default-gateway 192.168.1.97
+
+ip domain-name csns.local
+username admin privilege 15 secret cisco
+crypto key generate rsa modulus 1024
+line vty 0 15
+ login local
+ transport input ssh
+exit
+
+end
+write memory
+```
+
+---
+
+## 4. Budapest_R1 ✅
+
+```
+enable
+configure terminal
+
+hostname Budapest_R1
+enable secret cisco
+service password-encryption
+no ip domain-lookup
+banner motd #CSNS - Budapest R1 - jogosulatlan hozzaferes tilos#
+
+! ============ LAN (trunk a SW1 fele) ============
+interface GigabitEthernet0/0/0
+ description -> Budapest_SW1 Fa0/1
+ no ip address
+ no shutdown
+exit
+
+interface GigabitEthernet0/0/0.10
+ description VLAN10 SZERVER
+ encapsulation dot1Q 10
+ ip address 192.168.1.2 255.255.255.224
+ standby 10 ip 192.168.1.1
+ standby 10 priority 110
+ standby 10 preempt
+exit
+
+interface GigabitEthernet0/0/0.20
+ description VLAN20 KLIENS
+ encapsulation dot1Q 20
+ ip address 192.168.0.2 255.255.255.128
+ standby 20 ip 192.168.0.1
+ standby 20 priority 110
+ standby 20 preempt
+ ip helper-address 192.168.1.10
+exit
+
+interface GigabitEthernet0/0/0.30
+ description VLAN30 WIFI
+ encapsulation dot1Q 30
+ ip address 192.168.0.194 255.255.255.192
+ standby 30 ip 192.168.0.193
+ standby 30 priority 110
+ standby 30 preempt
+ ip helper-address 192.168.1.10
+ ip access-group 100 in
+exit
+
+interface GigabitEthernet0/0/0.99
+ description VLAN99 MGMT (native)
+ encapsulation dot1Q 99 native
+ ip address 192.168.1.98 255.255.255.240
+ standby 99 ip 192.168.1.97
+ standby 99 priority 110
+ standby 99 preempt
+exit
+
+! ============ ASA fele ============
+interface GigabitEthernet0/0/1
+ description -> Budapest-ASA1 inside1
+ ip address 192.168.1.114 255.255.255.252
+ no shutdown
+exit
+
+! ============ WAN R2 fele ============
+interface Serial0/1/0
+ description -> Budapest_R2 Se0/1/1
+ ip address 10.0.0.1 255.255.255.252
+ no shutdown
+exit
+
+! ============ ACL: WIFI nem eri el a SZERVER VLAN-t ============
+access-list 100 permit udp any host 192.168.1.10 eq 67
+access-list 100 deny ip 192.168.0.192 0.0.0.63 192.168.1.0 0.0.0.31
+access-list 100 permit ip any any
+
+! ============ OSPF ============
+router ospf 1
+ router-id 1.1.1.1
+ network 192.168.1.0 0.0.0.31 area 0
+ network 192.168.0.0 0.0.0.127 area 0
+ network 192.168.0.192 0.0.0.63 area 0
+ network 192.168.1.96 0.0.0.15 area 0
+ network 10.0.0.0 0.0.0.3 area 0
+ network 192.168.1.112 0.0.0.3 area 0
+ passive-interface GigabitEthernet0/0/0.10
+ passive-interface GigabitEthernet0/0/0.20
+ passive-interface GigabitEthernet0/0/0.30
+ passive-interface GigabitEthernet0/0/0.99
+exit
+
+! ============ Default route ============
+ip route 0.0.0.0 0.0.0.0 192.168.1.113
+ip route 0.0.0.0 0.0.0.0 192.168.1.3 250
+
+! ============ SSH ============
+ip domain-name csns.local
+username admin privilege 15 secret cisco
+crypto key generate rsa modulus 1024
+ip ssh version 2
+line con 0
+ password cisco
+ login
+exit
+line vty 0 4
+ login local
+ transport input ssh
+exit
+
+end
+write memory
+```
+
+> `250` = lebegő statikus: csak akkor lép be, ha a saját ASA-link kiesik,
+> és a forgalom a R2 → ASA inside2 útvonalon megy tovább.
+
+---
+
+## 5. Budapest_R2 ✅
+
+```
+enable
+configure terminal
+
+hostname Budapest_R2
+enable secret cisco
+service password-encryption
+no ip domain-lookup
+banner motd #CSNS - Budapest R2 - jogosulatlan hozzaferes tilos#
+
+! ============ LAN (trunk a SW2 fele) ============
+interface GigabitEthernet0/0/0
+ description -> Budapest_SW2 Fa0/1
+ no ip address
+ no shutdown
+exit
+
+interface GigabitEthernet0/0/0.10
+ description VLAN10 SZERVER
+ encapsulation dot1Q 10
+ ip address 192.168.1.3 255.255.255.224
+ standby 10 ip 192.168.1.1
+ standby 10 priority 100
+ standby 10 preempt
+exit
+
+interface GigabitEthernet0/0/0.20
+ description VLAN20 KLIENS
+ encapsulation dot1Q 20
+ ip address 192.168.0.3 255.255.255.128
+ standby 20 ip 192.168.0.1
+ standby 20 priority 100
+ standby 20 preempt
+ ip helper-address 192.168.1.10
+exit
+
+interface GigabitEthernet0/0/0.30
+ description VLAN30 WIFI
+ encapsulation dot1Q 30
+ ip address 192.168.0.195 255.255.255.192
+ standby 30 ip 192.168.0.193
+ standby 30 priority 100
+ standby 30 preempt
+ ip helper-address 192.168.1.10
+ ip access-group 100 in
+exit
+
+interface GigabitEthernet0/0/0.99
+ description VLAN99 MGMT (native)
+ encapsulation dot1Q 99 native
+ ip address 192.168.1.99 255.255.255.240
+ standby 99 ip 192.168.1.97
+ standby 99 priority 100
+ standby 99 preempt
+exit
+
+! ============ ASA fele ============
+interface GigabitEthernet0/0/1
+ description -> Budapest-ASA1 inside2
+ ip address 192.168.1.118 255.255.255.252
+ no shutdown
+exit
+
+! ============ WAN ============
+interface Serial0/1/1
+ description -> Budapest_R1 Se0/1/0 (DCE)
+ ip address 10.0.0.2 255.255.255.252
+ clock rate 64000
+ no shutdown
+exit
+
+interface Serial0/1/0
+ description -> Depo_R1 Se0/1/0
+ ip address 10.0.0.5 255.255.255.252
+ no shutdown
+exit
+
+interface Serial0/2/1
+ description -> Csomagpont_R1 Se0/1/0
+ ip address 10.0.0.9 255.255.255.252
+ no shutdown
+exit
+
+! ============ ACL: WIFI nem eri el a SZERVER VLAN-t ============
+access-list 100 permit udp any host 192.168.1.10 eq 67
+access-list 100 deny ip 192.168.0.192 0.0.0.63 192.168.1.0 0.0.0.31
+access-list 100 permit ip any any
+
+! ============ OSPF ============
+router ospf 1
+ router-id 2.2.2.2
+ network 192.168.1.0 0.0.0.31 area 0
+ network 192.168.0.0 0.0.0.127 area 0
+ network 192.168.0.192 0.0.0.63 area 0
+ network 192.168.1.96 0.0.0.15 area 0
+ network 10.0.0.0 0.0.0.3 area 0
+ network 10.0.0.4 0.0.0.3 area 0
+ network 10.0.0.8 0.0.0.3 area 0
+ network 192.168.1.116 0.0.0.3 area 0
+ passive-interface GigabitEthernet0/0/0.10
+ passive-interface GigabitEthernet0/0/0.20
+ passive-interface GigabitEthernet0/0/0.30
+ passive-interface GigabitEthernet0/0/0.99
+ default-information originate
+exit
+
+! ============ Default route ============
+ip route 0.0.0.0 0.0.0.0 192.168.1.117
+ip route 0.0.0.0 0.0.0.0 192.168.1.2 250
+
+! ============ SSH ============
+ip domain-name csns.local
+username admin privilege 15 secret cisco
+crypto key generate rsa modulus 1024
+ip ssh version 2
+line con 0
+ password cisco
+ login
+exit
+line vty 0 4
+ login local
+ transport input ssh
+exit
+
+end
+write memory
+```
+
+> A `default-information originate` miatt a Depo és a Csomagpont OSPF-en
+> keresztül kapja meg a `0.0.0.0/0` útvonalat.
+
+---
+
+## 6. Budapest-ASA1 ⚠️
+
+> **FIGYELEM:** az interface-nevek a te ASA-modelledtől függenek.
+> Először futtasd: `show interface ip brief` – és a lenti neveket igazítsd.
+> A `Gig1/1`, `Gig1/2`, `Gig1/3` a terv szerinti sorrend.
+
+```
+enable
+configure terminal
+
+hostname Budapest-ASA1
+enable password cisco
+domain-name csns.local
+
+! ============ Interface-ek ============
+interface GigabitEthernet1/1
+ nameif inside1
+ security-level 100
+ ip address 192.168.1.113 255.255.255.252
+ no shutdown
+exit
+
+interface GigabitEthernet1/2
+ nameif inside2
+ security-level 100
+ ip address 192.168.1.117 255.255.255.252
+ no shutdown
+exit
+
+interface GigabitEthernet1/3
+ nameif outside
+ security-level 0
+ ip address 203.0.113.2 255.255.255.252
+ no shutdown
+exit
+
+! ============ NAT: belső hálózatok PAT-ja ============
+object network OBJ-SERVER
+ subnet 192.168.1.0 255.255.255.224
+ nat (inside1,outside) dynamic interface
+exit
+object network OBJ-KLIENS
+ subnet 192.168.0.0 255.255.255.128
+ nat (inside1,outside) dynamic interface
+exit
+object network OBJ-WIFI
+ subnet 192.168.0.192 255.255.255.192
+ nat (inside1,outside) dynamic interface
+exit
+object network OBJ-MGMT
+ subnet 192.168.1.96 255.255.255.240
+ nat (inside1,outside) dynamic interface
+exit
+
+! ============ Statikus NAT: Linux web szerver ============
+object network OBJ-WEBSERVER
+ host 192.168.1.11
+ nat (inside1,outside) static 203.0.113.12
+exit
+
+! ============ Útvonalak ============
+route outside 0.0.0.0 0.0.0.0 203.0.113.1
+route inside1 192.168.0.0 255.255.254.0 192.168.1.114
+route inside2 192.168.0.0 255.255.254.0 192.168.1.118
+
+! ============ Külső ACL ============
+access-list OUTSIDE-IN extended permit tcp any host 203.0.113.12 eq 80
+access-list OUTSIDE-IN extended permit icmp any any echo-reply
+access-group OUTSIDE-IN in interface outside
+
+! ============ ICMP inspection ============
+policy-map global_policy
+ class inspection_default
+  inspect icmp
+exit
+icmp permit any outside
+
+end
+write memory
+```
+
+### Amit a PT nem tud (dokumentálni kell)
+
+| Parancs | Probléma |
+|---|---|
+| `same-security-traffic permit inter-interface` | PT nem támogatja |
+| `nat (inside,outside) source static A A destination static B B` | PT nem támogatja (VPN-hez kellene) |
+| `nat (inside,outside) 0 access-list NAME` | ezen a PT-verzión sem megy |
+| ASA SSH | PT-ben nem megbízható, ezért nincs bekapcsolva |
+
+> Az `inside1` ↔ `inside2` forgalom a PT-ben nem megy át az ASA-n.
+> Ezért a központi forgalom a **R1 ↔ R2 soros linken** megy, nem az ASA-n.
+
+---
+
+## 7. ISP (ISR4331) ✅
+
+```
+enable
+configure terminal
+
+hostname ISP
+enable secret cisco
+service password-encryption
+no ip domain-lookup
+banner motd #CSNS - Szolgaltato - jogosulatlan hozzaferes tilos#
+
+! ============ ASA fele ============
+interface GigabitEthernet0/0/0
+ description -> Budapest-ASA1 outside
+ ip address 203.0.113.1 255.255.255.252
+ no shutdown
+exit
+
+! ============ Csomagpont fele ============
+interface GigabitEthernet0/0/1
+ description -> Csomagpont_R1 Gi0/0/1
+ ip address 203.0.113.5 255.255.255.252
+ no shutdown
+exit
+
+! ============ Új iroda fele (switchport + SVI) ============
+interface Vlan1
+ description -> UJ-R Gi0/0/0
+ ip address 203.0.113.9 255.255.255.252
+ no shutdown
+exit
+
+! ============ "Internet" ============
+interface Loopback0
+ ip address 8.8.8.8 255.255.255.255
+exit
+
+! ============ Publikus NAT-cím visszairanyitasa ============
+ip route 203.0.113.12 255.255.255.255 203.0.113.2
+
+end
+write memory
+```
+
+> Ha az Új iroda még nincs a topológiában, a `Vlan1` blokk elhagyható.
+> Az „internet” szerepét a `Loopback0 8.8.8.8` játssza.
+
+---
+
+## 8. Depo_R1 ✅
+
+```
+enable
+configure terminal
+
+hostname Depo_R1
+enable secret cisco
+service password-encryption
+no ip domain-lookup
+banner motd #CSNS - Videki depo R1 - jogosulatlan hozzaferes tilos#
+
+interface Serial0/1/0
+ description -> Budapest_R2 Se0/1/0 DCE
+ ip address 10.0.0.6 255.255.255.252
+ clock rate 64000
+ no shutdown
+exit
+
+interface GigabitEthernet0/0/0
+ description -> Depo_SW1 Fa0/1
+ ip address 192.168.0.129 255.255.255.192
+ no shutdown
+exit
+
+ip dhcp excluded-address 192.168.0.129 192.168.0.137
+ip dhcp excluded-address 192.168.0.187 192.168.0.190
+
+ip dhcp pool DEPO-LAN
+ network 192.168.0.128 255.255.255.192
+ default-router 192.168.0.129
+ dns-server 192.168.1.10
+ domain-name csns.local
+ lease 0 8
+exit
+
+router ospf 1
+ router-id 3.3.3.3
+ network 10.0.0.4 0.0.0.3 area 0
+ network 192.168.0.128 0.0.0.63 area 0
+ passive-interface GigabitEthernet0/0/0
+exit
+
+ip domain-name csns.local
+username admin privilege 15 secret cisco
+crypto key generate rsa modulus 1024
+line con 0
+ password cisco
+ login
+exit
+line vty 0 4
+ login local
+ transport input ssh
+exit
+
+end
+write memory
+```
+
+---
+
+## 9. Depo_SW1 ✅
+
+```
+enable
+configure terminal
+
+hostname Depo_SW1
+enable secret cisco
+service password-encryption
+no ip domain-lookup
+banner motd #CSNS - Videki depo SW1 - jogosulatlan hozzaferes tilos#
+
+vtp mode transparent
+
+vlan 10
+ name TERMINAL
+exit
+
+interface FastEthernet0/1
+ description -> Depo_R1 Gig0/0/0
+ switchport mode access
+ switchport access vlan 10
+ switchport nonegotiate
+ no shutdown
+exit
+
+interface FastEthernet0/10
+ description Depo_Laptop1
+ switchport mode access
+ switchport access vlan 10
+ switchport nonegotiate
+ switchport port-security
+ switchport port-security maximum 1
+ switchport port-security mac-address sticky
+ switchport port-security violation shutdown
+ no shutdown
+exit
+
+interface FastEthernet0/11
+ description Depo_Laptop2
+ switchport mode access
+ switchport access vlan 10
+ switchport nonegotiate
+ switchport port-security
+ switchport port-security maximum 1
+ switchport port-security mac-address sticky
+ switchport port-security violation shutdown
+ no shutdown
+exit
+
+interface range FastEthernet0/2-9
+ shutdown
+exit
+interface range FastEthernet0/12-24
+ shutdown
+exit
+
+spanning-tree mode rapid-pvst
+
+interface Vlan10
+ description Menedzsment
+ ip address 192.168.0.130 255.255.255.192
+ no shutdown
+exit
+ip default-gateway 192.168.0.129
+
+ip domain-name csns.local
+username admin privilege 15 secret cisco
+crypto key generate rsa modulus 1024
+line vty 0 15
+ login local
+ transport input ssh
+exit
+
+end
+write memory
+```
+
+---
+
+## 10. Csomagpont_R1 ✅ (VPN nélkül)
+
+```
+enable
+configure terminal
+
+hostname Csomagpont_R1
+enable secret cisco
+service password-encryption
+no ip domain-lookup
+banner motd #CSNS - Csomagpont iroda R1 - jogosulatlan hozzaferes tilos#
+
+interface GigabitEthernet0/0/1
+ description -> ISP Gig0/0/1
+ ip address 203.0.113.6 255.255.255.252
+ ip nat outside
+ no shutdown
+exit
+
+interface GigabitEthernet0/0/0
+ description -> Csomagpont_PC1
+ ip address 192.168.1.33 255.255.255.224
+ ip nat inside
+ no shutdown
+exit
+
+interface Serial0/1/0
+ description -> Budapest_R2 Se0/2/1 DCE - tartalek
+ ip address 10.0.0.10 255.255.255.252
+ clock rate 64000
+ no shutdown
+exit
+
+ip dhcp excluded-address 192.168.1.33 192.168.1.41
+ip dhcp excluded-address 192.168.1.59 192.168.1.62
+
+ip dhcp pool CSOMAG-LAN
+ network 192.168.1.32 255.255.255.224
+ default-router 192.168.1.33
+ dns-server 192.168.1.10
+ domain-name csns.local
+ lease 0 8
+exit
+
+! ============ NAT kivetel: a VPN forgalom ne kapjon PAT-ot ============
+access-list 110 deny ip 192.168.1.32 0.0.0.31 192.168.0.0 0.0.1.255
+access-list 110 permit ip 192.168.1.32 0.0.0.31 any
+
+route-map NATEXEMPT permit 10
+ match ip address 110
+exit
+
+ip nat inside source route-map NATEXEMPT interface GigabitEthernet0/0/1 overload
+
+! ============ Útvonalak ============
+ip route 0.0.0.0 0.0.0.0 203.0.113.5
+ip route 192.168.0.0 255.255.254.0 203.0.113.5
+
+ip domain-name csns.local
+username admin privilege 15 secret cisco
+crypto key generate rsa modulus 1024
+line con 0
+ password cisco
+ login
+exit
+line vty 0 4
+ login local
+ transport input ssh
+exit
+
+end
+write memory
+```
+
+> A `dns-server 192.168.1.10` csak a **VPN felépülése után** lesz elérhető.
+> Addig a telephelyen `8.8.8.8`-at használj DNS-ként.
+
+### ⛔ VPN (blokkolt – PT-korlát)
+
+```
+! --- csak akkor, ha a NAT-kivetel megoldhato ---
+crypto isakmp policy 10
+ authentication pre-share
+ encryption aes
+ hash sha
+ group 2
+ lifetime 86400
+exit
+crypto isakmp key cisco123 address 203.0.113.2
+
+crypto ipsec transform-set TS-VPN esp-aes 256 esp-sha-hmac
+
+access-list 120 permit ip 192.168.1.32 0.0.0.31 192.168.0.0 0.0.1.255
+
+crypto map CM-VPN 10 ipsec-isakmp
+ set peer 203.0.113.2
+ set transform-set TS-VPN
+ match address 120
+exit
+
+interface GigabitEthernet0/0/1
+ crypto map CM-VPN
+exit
+```
+
+---
+
+## 11. Budapest_HR (WiFi router) ⛔
+
+Nem CLI, hanem GUI. A beállítások:
+
+| Beállítás | Érték |
+|---|---|
+| Mód | Access Point (DHCP **kikapcsolva**) |
+| Kábel | **LAN** port → SW2 Fa0/20 |
+| SSID | `CSNS-WIFI` |
+| Biztonság | WPA2-Personal, kulcs: `csns2026` |
+| SSID Broadcast | be |
+| Router IP | 192.168.0.196 / 255.255.255.192 |
+| DHCP | **off** (a címet a R1/R2 adja) |
+
+> A kliensek a `192.168.0.192/26` tartományból kapnak címet, átjáró `192.168.0.193`,
+> DNS `192.168.1.10`. A WiFi kliens **nem** éri el a szerver VLAN-t (ACL 100).
+
+---
+
+## 12. UJ-R (Új iroda) ⛔ – még nincs a topológiában
+
+```
+enable
+configure terminal
+
+hostname UJ-R
+enable secret cisco
+service password-encryption
+no ip domain-lookup
+banner motd #CSNS - Uj iroda R1 - jogosulatlan hozzaferes tilos#
+
+interface GigabitEthernet0/0/0
+ description -> ISP Vlan1
+ ip address 203.0.113.10 255.255.255.252
+ ip nat outside
+ no shutdown
+exit
+
+interface GigabitEthernet0/0/1
+ description -> UJ_SW1 / PC3
+ ip address 192.168.1.65 255.255.255.224
+ ip nat inside
+ no shutdown
+exit
+
+ip dhcp excluded-address 192.168.1.65 192.168.1.69
+
+ip dhcp pool UJ-LAN
+ network 192.168.1.64 255.255.255.224
+ default-router 192.168.1.65
+ dns-server 8.8.8.8
+ domain-name csns.local
+ lease 0 8
+exit
+
+access-list 1 permit 192.168.1.64 0.0.0.31
+ip nat inside source list 1 interface GigabitEthernet0/0/0 overload
+
+ip route 0.0.0.0 0.0.0.0 203.0.113.9
+
+end
+write memory
+```
+
+---
+
+## 13. Ellenőrző lista (minden eszközön)
+
+### Kapcsolók
+
+```
+show vlan brief
+show interfaces trunk
+show interfaces status
+show spanning-tree
+show etherchannel summary
+show port-security interface FastEthernet0/10
+show ip interface brief
+```
+
+### Routerek
+
+```
+show ip interface brief
+show ip ospf neighbor
+show ip route
+show standby brief
+show ip dhcp binding
+show access-lists
+show ip nat translations
+```
+
+### ASA
+
+```
+show interface ip brief
+show nameif
+show route
+show nat
+show access-list OUTSIDE-IN
+show conn
+```
+
+### Végpontok
+
+```
+ping <átjáró>
+ping 192.168.1.10
+ping 8.8.8.8
+ping 203.0.113.12
+```
+
+---
+
+## 14. Nyitott pontok
+
+| # | Feladat | Állapot |
+|---|---|---|
+| 1 | ASA interface-nevek ellenőrzése (`show interface ip brief`) | ⛔ hostname sem állt be |
+| 2 | VPN (ASA ↔ Csomagpont_R1) | ⛔ PT NAT-korlát |
+| 3 | Budapest_HR WiFi router | ⛔ nincs meg |
+| 4 | Új iroda (UJ-R + PC3) | ⛔ nincs a `.pkt`-ban |
+| 5 | Windows + Linux szerverek (VirtualBox) | ⛔ 15 pontos tétel |
+| 6 | `write memory` minden eszközön | folyamatos |
+| 7 | Dokumentációs ellentmondás: `192.168.0.0/23` vs `10.10.0.0/23` | ⚠️ |
