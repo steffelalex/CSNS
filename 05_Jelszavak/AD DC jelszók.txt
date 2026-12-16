@@ -1,0 +1,43 @@
+Budapest Dolgozo01 jelszó
+
+BpDolgoz#01
+
+Budapest Dolgozo02 jelszó
+
+BpDolgoz#02
+
+Budapest Vezeto01 jelszó
+
+BpVezeto#01
+
+Budapest IT jelszó
+
+BpIT#01
+
+--------------
+
+Vidéki Dolgozo01 jelszó
+
+VkDolgozo#01
+
+Vidéki Dolgozo02 jelszó
+
+VkDolgozo#02
+
+Vidéki Vezeto01 jelszó
+
+VvVezeto#01
+
+----------------
+
+Csomag Dolgozo01 jelszó
+
+CSmDolgozo#01
+
+Csomag Dolgozo02 jelszó
+
+CSmDolgozo#02
+
+Csomag Vezeto01 jelszó
+
+CSmVezeto#01
